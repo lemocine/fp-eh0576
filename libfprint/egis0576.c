@@ -23,6 +23,8 @@
 
 #include "drivers_api.h"
 
+#include <string.h>
+
 /* Sequence types */
 typedef enum {
   SEQ_INIT,
@@ -59,6 +61,38 @@ struct _FpDeviceEgis0576
 G_DECLARE_FINAL_TYPE (FpDeviceEgis0576, fpi_device_egis0576, FPI, DEVICE_EGIS0576, FpImageDevice);
 G_DEFINE_TYPE (FpDeviceEgis0576, fpi_device_egis0576, FP_TYPE_IMAGE_DEVICE);
 
+static void
+autocontrast_img (guchar *img)
+{
+  int min = 255;
+  int max = 0;
+
+  for (int i = 0; i < EGIS0576_IMG_SIZE; i++)
+    {
+      if (img[i] < min)
+        min = img[i];
+      if (img[i] > max)
+        max = img[i];
+    }
+
+  int range = max - min;
+  if (range < 1)
+    range = 1;
+
+  for (int i = 0; i < EGIS0576_IMG_SIZE; i++)
+    img[i] = (guchar) ((img[i] - min) * 255 / range);
+}
+
+static void
+egis0576_reset_session (FpDeviceEgis0576 *self)
+{
+  self->has_background = FALSE;
+  memset (self->background, 0, sizeof (self->background));
+  self->seq_type = SEQ_INIT;
+  self->seq_pkt_index = 0;
+  self->stop = FALSE;
+}
+
 /*
  * ========================
  * Processing
@@ -66,50 +100,100 @@ G_DEFINE_TYPE (FpDeviceEgis0576, fpi_device_egis0576, FP_TYPE_IMAGE_DEVICE);
  */
 #define MIN(a, b) (((a) < (b)) ? (a) : (b))
 
+/* Background subtraction with full-range contrast — avoids normalize_img binarization. */
 static void
-normalize_img (guchar *bg, guchar *img, double *dark_portion)
+subtract_and_autocontrast (guchar *bg, const guchar *img, guchar *out, double *dark_portion)
 {
-  // Find diffs, min and max
-  int diff[EGIS0576_IMG_SIZE];
-  int min = 255;
-  int max = 0;
+  for (int i = 0; i < EGIS0576_IMG_SIZE; i++)
+    {
+      int d = (int) bg[i] - (int) img[i];
+
+      if (d < 0)
+        d = -d;
+      out[i] = (guchar) d;
+    }
+
+  autocontrast_img (out);
+
+  int dark = 0;
+  for (int i = 0; i < EGIS0576_IMG_SIZE; i++)
+    if (out[i] < 128)
+      dark++;
+  *dark_portion = (double) dark / EGIS0576_IMG_SIZE;
+}
+
+static double
+egis0576_mean_abs_diff (const guchar *bg, const guchar *img)
+{
+  double sum = 0;
 
   for (int i = 0; i < EGIS0576_IMG_SIZE; i++)
     {
-      diff[i] = (int) bg[i] - (int) img[i];
-      if (diff[i] < min)
-        min = diff[i];
-      if (diff[i] > max)
-        max = diff[i];
+      int d = (int) bg[i] - (int) img[i];
+
+      if (d < 0)
+        d = -d;
+      sum += d;
     }
 
-  max -= EGIS0576_CONTRAST;
-  min += EGIS0576_CONTRAST;
-  int range = max - min;
-  if (range == 0)
-    range = 1;  // Prevent division by zero
+  return sum / EGIS0576_IMG_SIZE;
+}
 
-  // Adjust contrast / normalize
-  int count_ridges = 0;
-  for (int i = 0; i < EGIS0576_IMG_SIZE; i++)
+static int
+egis0576_count_unique (const guchar *img, int size)
+{
+  guchar seen[256];
+  int unique = 0;
+
+  memset (seen, 0, sizeof (seen));
+  for (int i = 0; i < size; i++)
     {
-      int normalized = ((diff[i] - min) * 255) / range;
-
-      if (normalized < EGIS0576_RIDGE)
+      if (!seen[img[i]])
         {
-          if (normalized < EGIS0576_CLAMP0)
-            normalized = 0;
-          count_ridges++;
+          seen[img[i]] = 1;
+          unique++;
         }
-      else if (normalized > EGIS0576_CLAMP255)
-        {
-          normalized = 255;
-        }
-
-      img[i] = (unsigned char) normalized;
     }
 
-  *dark_portion = (double) count_ridges / EGIS0576_IMG_SIZE;
+  return unique;
+}
+
+static gboolean
+egis0576_capture_quality_ok (const guchar *bg, const guchar *img,
+                             const guchar *processed, double dark_portion,
+                             double *mean_abs_diff)
+{
+  *mean_abs_diff = egis0576_mean_abs_diff (bg, img);
+
+  if (*mean_abs_diff < EGIS0576_MIN_ABS_DIFF)
+    return FALSE;
+  if (dark_portion < EGIS0576_DARK_PORTION || dark_portion > EGIS0576_DARK_PORTION_MAX)
+    return FALSE;
+  if (egis0576_count_unique (processed, EGIS0576_IMG_SIZE) < EGIS0576_MIN_PROCESSED_UNIQ)
+    return FALSE;
+
+  return TRUE;
+}
+
+static gboolean
+egis0576_bg_is_valid (const guchar *bg)
+{
+  gint variance = fpi_std_sq_dev (bg, EGIS0576_IMG_SIZE);
+  int unique = 0;
+  guchar seen[256];
+
+  memset (seen, 0, sizeof (seen));
+  for (int i = 0; i < EGIS0576_IMG_SIZE; i++)
+  {
+      if (!seen[bg[i]])
+        {
+          seen[bg[i]] = 1;
+          unique++;
+        }
+    }
+
+  /* Flat/empty frames are useless for subtraction. */
+  return variance >= 1.0 && unique >= 5;
 }
 
 /* Uses nearest neighbor interpolation */
@@ -179,62 +263,112 @@ process_finger (FpDevice *dev, FpiUsbTransfer *transfer)
 {
   FpImageDevice *img_self = FP_IMAGE_DEVICE (dev);
   FpDeviceEgis0576 *self = FPI_DEVICE_EGIS0576 (dev);
-
   guchar *img = transfer->buffer;
+  guchar processed[EGIS0576_IMG_SIZE];
 
   gint variance = fpi_std_sq_dev (img, EGIS0576_IMG_SIZE);
 
   if (!self->has_background)
     {
-      /* Background has been gathered, user can put finger on sensor. */
       if (variance < EGIS0576_BG_VARIANCE)
         {
+          if (!egis0576_bg_is_valid (img))
+            {
+              fp_dbg ("Rejecting flat/invalid background frame (variance %d)", variance);
+              self->seq_type = SEQ_REPEAT;
+              fpi_ssm_next_state_delayed (transfer->ssm, 50);
+              return;
+            }
+
           memcpy (self->background, img, EGIS0576_IMG_SIZE);
           self->has_background = TRUE;
 
           fpi_device_report_finger_status (dev, FP_FINGER_STATUS_NEEDED);
 
           self->seq_type = SEQ_REPEAT;
-          fpi_ssm_next_state_delayed (transfer->ssm, 50);
+          fpi_ssm_next_state_delayed (transfer->ssm, 300);
           return;
         }
 
-      /* User should remove finger so the driver can grab a clear image. */
       fpi_image_device_retry_scan (img_self, FP_DEVICE_RETRY_REMOVE_FINGER);
-
       self->seq_type = SEQ_REPEAT;
       fpi_ssm_next_state_delayed (transfer->ssm, 500);
       return;
     }
 
+  FpiImageDeviceState img_state;
+
+  g_object_get (G_OBJECT (dev), "fpi-image-device-state", &img_state, NULL);
+
   gboolean finger_present = FALSE;
   double dark_portion = -1;
+  double mean_abs_diff = 0;
+
   if (variance > EGIS0576_VARIANCE)
     {
-      normalize_img (self->background, img, &dark_portion);
-      finger_present = dark_portion > EGIS0576_DARK_PORTION;
+      subtract_and_autocontrast (self->background, img, processed, &dark_portion);
+      finger_present = egis0576_capture_quality_ok (self->background, img, processed,
+                                                    dark_portion, &mean_abs_diff);
     }
 
-  fp_dbg ("Finger status (present, variance, dark port) : "
-          "%d , %d, %.2f",
-          finger_present, variance, dark_portion);
+  fp_dbg ("Finger status (present, variance, dark port, abs diff, state) : "
+          "%d , %d, %.2f, %.2f, %d",
+          finger_present, variance, dark_portion, mean_abs_diff, img_state);
+
+  /* libfprint waits for finger-off between enroll samples — don't spam captures. */
+  if (img_state == FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_OFF)
+    {
+      if (variance < EGIS0576_BG_VARIANCE)
+        fpi_image_device_report_finger_status (img_self, FALSE);
+
+      self->seq_type = SEQ_POLL;
+      self->seq_pkt_index = 0;
+      fpi_ssm_next_state_delayed (transfer->ssm, 200);
+      return;
+    }
 
   if (!finger_present)
     {
+      if (variance > EGIS0576_VARIANCE && self->has_background)
+        {
+          fp_dbg ("Rejecting low-quality capture, recalibrating background");
+          self->has_background = FALSE;
+          fpi_image_device_retry_scan (img_self, FP_DEVICE_RETRY_REMOVE_FINGER);
+        }
+      else
+        {
+          fpi_image_device_report_finger_status (img_self, FALSE);
+        }
+
       self->seq_type = SEQ_REPEAT;
-      fpi_image_device_report_finger_status (img_self, FALSE);
-      fpi_ssm_next_state_delayed (transfer->ssm, 50);
+      fpi_ssm_next_state_delayed (transfer->ssm, 200);
+      return;
+    }
+
+  if (img_state == FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_ON)
+    {
+      fpi_image_device_report_finger_status (img_self, TRUE);
+      self->seq_type = SEQ_REPEAT;
+      fpi_ssm_next_state_delayed (transfer->ssm, 100);
+      return;
+    }
+
+  if (img_state != FPI_IMAGE_DEVICE_STATE_CAPTURE)
+    {
+      self->seq_type = SEQ_REPEAT;
+      fpi_ssm_next_state_delayed (transfer->ssm, 100);
       return;
     }
 
   FpImage *fp_img = fp_image_new (EGIS0576_CANVAS_WIDTH, EGIS0576_CANVAS_HEIGHT);
-  /* Sensor returns full image */
-  upscale_and_pad_img (img, fp_img->data);
+  upscale_and_pad_img (processed, fp_img->data);
 
   fpi_image_device_report_finger_status (img_self, TRUE);
   fpi_image_device_image_captured (img_self, fp_img);
+  fpi_image_device_report_finger_status (img_self, FALSE);
 
-  fpi_ssm_next_state_delayed (transfer->ssm, 50);
+  self->seq_type = SEQ_REPEAT;
+  fpi_ssm_next_state_delayed (transfer->ssm, 300);
 }
 
 static void
@@ -497,7 +631,10 @@ sm_cb (FpiSsm *ssm, FpDevice *dev, GError *error)
     g_error_free (error);
 
   if (self->stop)
-    fpi_image_device_deactivate_complete (img_dev, NULL);
+    {
+      egis0576_reset_session (self);
+      fpi_image_device_deactivate_complete (img_dev, NULL);
+    }
 }
 
 /*
@@ -509,7 +646,7 @@ dev_activate (FpImageDevice *dev)
   FpDeviceEgis0576 *self = FPI_DEVICE_EGIS0576 (dev);
   FpiSsm *ssm = fpi_ssm_new (FP_DEVICE (dev), ssm_run_state, NUM_STATES);
 
-  self->stop = FALSE;
+  egis0576_reset_session (self);
 
   fpi_ssm_start (ssm, sm_cb);
 
@@ -590,7 +727,7 @@ fpi_device_egis0576_class_init (FpDeviceEgis0576Class *klass)
   dev_class->id_table = id_table;
   dev_class->scan_type = FP_SCAN_TYPE_PRESS;
   dev_class->nr_enroll_stages = 40;
-  dev_class->temp_hot_seconds = 0;
+  dev_class->temp_hot_seconds = -1; /* EH576 false-triggers HOT during long enroll */
 
   img_class->img_open = dev_init;
   img_class->img_close = dev_deinit;
@@ -600,5 +737,5 @@ fpi_device_egis0576_class_init (FpDeviceEgis0576Class *klass)
   img_class->img_width = EGIS0576_CANVAS_WIDTH;
   img_class->img_height = EGIS0576_CANVAS_HEIGHT;
 
-  img_class->bz3_threshold = 10; /* security issue, can score more but not reliably */
+  img_class->bz3_threshold = 5; /* 3 caused false duplicate between different fingers */
 }
